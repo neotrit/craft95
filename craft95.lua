@@ -12,7 +12,7 @@
   Notepad, Calculator, Minesweeper, Run..., Shut Down...
 ]]
 
-local VERSION = "1.0"
+local VERSION = "1.1"
 
 if not term.isColour or not term.isColour() then
   printError("Craft95 needs an Advanced Computer (colour screen).")
@@ -77,6 +77,66 @@ local function clockText(fmt)
   local ok, s = pcall(os.date, fmt)
   if ok and type(s) == "string" then return s end
   return textutils.formatTime(os.time(), true)
+end
+
+------------------------------------------------------------------------
+-- Sounds (speaker peripheral; silently does nothing without one)
+------------------------------------------------------------------------
+local soundOn = settings.get("craft95.sound") ~= false
+local soundTimers = {}
+
+-- each note: { time (s), instrument, pitch 0-24, volume }
+local TUNES = {
+  startup  = { {0, "harp", 6, 0.8}, {0, "bell", 6}, {0.2, "bell", 10}, {0.4, "bell", 13},
+               {0.6, "bell", 18}, {0.6, "chime", 18, 0.6}, {1.0, "chime", 22, 0.7},
+               {1.0, "bell", 13, 0.6}, {1.0, "harp", 6, 0.6}, {1.4, "chime", 24, 0.5} },
+  shutdown = { {0, "bell", 18}, {0.25, "bell", 13}, {0.5, "bell", 10},
+               {0.75, "chime", 6, 0.8}, {0.75, "harp", 1, 0.6} },
+  ding     = { {0, "chime", 18}, {0, "bell", 18, 0.5} },
+  error    = { {0, "harp", 6}, {0, "harp", 10}, {0, "harp", 13}, {0, "bass", 6, 0.8} },
+  menu     = { {0, "hat", 20, 0.3} },
+  minimize = { {0, "xylophone", 16, 0.4}, {0.05, "xylophone", 11, 0.4} },
+  maximize = { {0, "xylophone", 11, 0.4}, {0.05, "xylophone", 16, 0.4} },
+  click    = { {0, "hat", 16, 0.25} },
+  boom     = { {0, "basedrum", 0}, {0, "snare", 4}, {0.1, "basedrum", 0, 0.7} },
+  win      = { {0, "pling", 12}, {0.15, "pling", 16}, {0.3, "pling", 19}, {0.45, "pling", 24} },
+}
+
+local function speaker()
+  if not soundOn then return nil end
+  return (peripheral.find("speaker"))
+end
+
+local function note(spk, n)
+  pcall(spk.playNote, n[2], n[4] or 1, n[3])
+end
+
+-- non-blocking: later notes are played from the main loop via timers
+local function sfx(name)
+  local spk, tune = speaker(), TUNES[name]
+  if not spk or not tune then return end
+  local groups = {}
+  for _, n in ipairs(tune) do
+    if n[1] <= 0 then
+      note(spk, n)
+    else
+      groups[n[1]] = groups[n[1]] or {}
+      table.insert(groups[n[1]], n)
+    end
+  end
+  for t, list in pairs(groups) do soundTimers[os.startTimer(t)] = list end
+end
+
+-- blocking: for the boot / shutdown screens; returns tune length
+local function sfxSync(name)
+  local spk, tune = speaker(), TUNES[name]
+  if not spk or not tune then return 0 end
+  local now = 0
+  for _, n in ipairs(tune) do
+    if n[1] > now then sleep(n[1] - now); now = n[1] end
+    note(spk, n)
+  end
+  return now
 end
 
 -- drawing on the back buffer (window manager)
@@ -229,6 +289,7 @@ local function toggleMax(w)
     w.maximized = true
   end
   applyGeometry(w)
+  sfx(w.maximized and "maximize" or "minimize")
   resume(w, { "term_resize", n = 1 })
 end
 
@@ -449,6 +510,7 @@ local function openStartMenu()
     { label = "Shut Down...",  icon = { "\4", colors.white, colors.red },     action = function() openShutdown() end },
   }
   openMenu(items, 1, H - #items, { strip = true, start = true })
+  sfx("menu")
 end
 
 local function desktopMenu()
@@ -459,6 +521,12 @@ local function desktopMenu()
         pcall(settings.save)
       end },
     { label = "Refresh" },
+    { label = soundOn and "Sounds: On" or "Sounds: Off", action = function()
+        soundOn = not soundOn
+        settings.set("craft95.sound", soundOn)
+        pcall(settings.save)
+        sfx("ding")
+      end },
     { sep = true },
     { label = "Properties", action = function() openAbout() end },
   }
@@ -506,7 +574,9 @@ local function onClick(btn, mx, my)
         if focused == b.win and not b.win.minimized then
           b.win.minimized = true
           focused = topVisible()
+          sfx("minimize")
         else
+          if b.win.minimized then sfx("maximize") end
           focus(b.win)
         end
         return
@@ -524,7 +594,7 @@ local function onClick(btn, mx, my)
         if rx == b[1] then
           if b[2] == "close" then closeWindow(w)
           elseif b[2] == "max" then toggleMax(w)
-          elseif b[2] == "min" then w.minimized = true; focused = topVisible() end
+          elseif b[2] == "min" then w.minimized = true; focused = topVisible(); sfx("minimize") end
           return
         end
       end
@@ -640,6 +710,11 @@ local function handle(ev)
     broadcast(ev)
   elseif e == "timer" and ev[2] == clockTimer then
     clockTimer = os.startTimer(1)
+  elseif e == "timer" and soundTimers[ev[2]] then
+    local list = soundTimers[ev[2]]
+    soundTimers[ev[2]] = nil
+    local spk = speaker()
+    if spk then for _, n in ipairs(list) do note(spk, n) end end
   else
     broadcast(ev)
   end
@@ -657,6 +732,7 @@ msgBox = function(title, text, kind)
   for _, l in ipairs(lines) do mw = math.max(mw, #l) end
   local w = math.max(mw + 8, #title + 8, 18)
   local h = math.min(#lines + 6, H - 1)
+  sfx(kind == "error" and "error" or "ding")
   launch(title, function()
     while true do
       local cw, ch = term.getSize()
@@ -1265,9 +1341,13 @@ local function appMines()
             tmr = os.startTimer(1)
           end
           open(x, y)
+          if state == "lost" then sfx("boom")
+          elseif state == "won" then sfx("win")
+          else sfx("click") end
         elseif a == 2 and not cell.open then
           cell.flag = not cell.flag
           flags = flags + (cell.flag and 1 or -1)
+          sfx("click")
         end
       end
     elseif e == "timer" and a == tmr then
@@ -1381,7 +1461,8 @@ openAbout    = function()
     "Craft95 v" .. VERSION .. "\nA Windows 95 style shell for " .. os.version()
     .. "\n\nComputer ID: " .. os.getComputerID()
     .. (os.getComputerLabel() and ("\nLabel: " .. os.getComputerLabel()) or "")
-    .. "\nFree space: " .. fmtSize(free), "info")
+    .. "\nFree space: " .. fmtSize(free)
+    .. "\nSound: " .. (not soundOn and "off" or (peripheral.find("speaker") and "on" or "no speaker")), "info")
 end
 
 icons = {
@@ -1421,7 +1502,8 @@ local function splash()
   centered(native, cy + 3, "Craft95", colors.white, colors.lightBlue)
   centered(native, cy + 5, "Starting Craft95...", colors.blue, colors.lightBlue)
   centered(native, H, os.version(), colors.blue, colors.lightBlue)
-  sleep(1.2)
+  local t = sfxSync("startup")
+  sleep(math.max(0.3, 1.6 - t))
 end
 
 local function goodbye()
@@ -1431,7 +1513,8 @@ local function goodbye()
   local cy = math.floor(H / 2) - 2
   logo(native, math.floor(W / 2) - 1, cy)
   centered(native, cy + 4, "Craft95 is shutting down...", colors.white, colors.lightBlue)
-  sleep(1)
+  sfxSync("shutdown")
+  sleep(0.6)
 end
 
 ------------------------------------------------------------------------
